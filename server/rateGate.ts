@@ -315,8 +315,22 @@ class ModelRateGate {
 
 export const modelRateGate = new ModelRateGate();
 
-// Constant-time access key verification & server-issued HttpOnly session cookie for the Studio UI
-const SESSION_SECRET = crypto.randomBytes(32);
+// Constant-time access key verification & server-issued session tokens for the Studio UI
+const FALLBACK_SESSION_SECRET = crypto.randomBytes(32);
+
+function getSessionSecret(): Buffer {
+  const seed = (
+    process.env.STUDIO_ACCESS_KEY ||
+    process.env.GEMINI_API_KEY ||
+    process.env.API_KEY ||
+    ''
+  ).trim();
+  if (!seed) return FALLBACK_SESSION_SECRET;
+  return crypto
+    .createHash('sha256')
+    .update(`teacher-voice-library:studio-session:v1:${seed}`, 'utf8')
+    .digest();
+}
 
 export function constantTimeEqual(a: string, b: string): boolean {
   const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
@@ -328,7 +342,7 @@ export function createStudioSessionToken(): string {
   const issuedAt = String(Date.now());
   const nonce = crypto.randomBytes(12).toString('hex');
   const payload = `${issuedAt}.${nonce}`;
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(payload).digest('hex');
+  const sig = crypto.createHmac('sha256', getSessionSecret()).update(payload).digest('hex');
   return `${payload}.${sig}`;
 }
 
@@ -342,7 +356,7 @@ export function verifyStudioSessionToken(token?: string): boolean {
   // Valid for 24h
   if (Date.now() - issuedAt > 24 * 60 * 60 * 1000) return false;
   const expectedSig = crypto
-    .createHmac('sha256', SESSION_SECRET)
+    .createHmac('sha256', getSessionSecret())
     .update(`${issuedAtStr}.${nonce}`)
     .digest('hex');
   return constantTimeEqual(sig, expectedSig);

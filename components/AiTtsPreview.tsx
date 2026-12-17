@@ -15,6 +15,15 @@ interface AiTtsPreviewProps {
   systemInstruction?: string;
 }
 
+function getStudioSessionHeaders(): Record<string, string> {
+  if (typeof document === 'undefined') return {};
+  const token = document
+    .querySelector('meta[name="studio-session"]')
+    ?.getAttribute('content')
+    ?.trim();
+  return token ? { 'x-studio-session': token } : {};
+}
+
 function base64ToBlob(base64: string, mimeType: string): Blob {
   const binaryString = atob(base64);
   const len = binaryString.length;
@@ -83,10 +92,11 @@ const AiTtsPreview: React.FC<AiTtsPreviewProps> = ({ text, voices, systemInstruc
 
     try {
       const parsed = systemInstruction ? parseMarkdownBrief(systemInstruction) : null;
+      const sessionHeaders = getStudioSessionHeaders();
       const res = await fetch('/api/tts/generate', {
         method: 'POST',
         credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...sessionHeaders },
         body: JSON.stringify({
           voiceName: selectedVoiceName,
           transcript: text,
@@ -104,7 +114,10 @@ const AiTtsPreview: React.FC<AiTtsPreviewProps> = ({ text, voices, systemInstruc
         for (let attempt = 0; attempt < 90; attempt++) {
           await new Promise((r) => setTimeout(r, 1500));
           if (!isMountedRef.current) return;
-          const jobRes = await fetch(data.statusUrl, { credentials: 'same-origin' });
+          const jobRes = await fetch(data.statusUrl, {
+            credentials: 'same-origin',
+            headers: sessionHeaders,
+          });
           const jobData = await jobRes.json().catch(() => ({}));
           if (!jobRes.ok) {
             throw new Error(jobData.error || `Job check failed (${jobRes.status})`);

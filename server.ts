@@ -713,7 +713,15 @@ async function startServer() {
     next();
   });
 
-  // Issue an HttpOnly signed browser session cookie when serving the Studio HTML page
+  const injectSessionMeta = (html: string, token: string): string => {
+    const metaTag = `<meta name="studio-session" content="${token}" />`;
+    if (html.includes("</head>")) {
+      return html.replace("</head>", `  ${metaTag}\n</head>`);
+    }
+    return `${metaTag}\n${html}`;
+  };
+
+  // Issue an HttpOnly signed browser session cookie (and res.locals token for HTML meta fallback) when serving the Studio HTML page
   app.use((req, res, next) => {
     if (
       req.method === "GET" &&
@@ -722,19 +730,23 @@ async function startServer() {
       String(req.headers.accept || "").includes("text/html")
     ) {
       const cookies = parseCookies(req.headers.cookie);
-      if (!verifyStudioSessionToken(cookies.studio_session)) {
+      let sessionToken = cookies.studio_session;
+      if (!verifyStudioSessionToken(sessionToken)) {
+        sessionToken = createStudioSessionToken();
         const forwardedProto = String(req.headers["x-forwarded-proto"] || "")
           .split(",")[0]
           .trim();
         const isHttps = req.secure || forwardedProto === "https";
-        res.cookie("studio_session", createStudioSessionToken(), {
+        res.cookie("studio_session", sessionToken, {
           httpOnly: true,
           sameSite: isHttps ? "none" : "lax",
           secure: isHttps,
+          ...(isHttps ? { partitioned: true } : {}),
           path: "/",
           maxAge: 24 * 60 * 60 * 1000,
-        });
+        } as any);
       }
+      res.locals.studioSessionToken = sessionToken;
     }
     next();
   });
@@ -750,7 +762,7 @@ async function startServer() {
     res.json({ status: "ok" });
   });
 
-  // Require x-api-key (matching STUDIO_ACCESS_KEY via constant-time compare) OR valid Studio session cookie on all /api/tts* routes
+  // Require x-api-key (matching STUDIO_ACCESS_KEY via constant-time compare) OR valid Studio session cookie/header on all /api/tts* routes
   const requireTtsAuth = (req: any, res: any, next: any) => {
     const rawHeaderKey = req.headers["x-api-key"];
     const providedKey = typeof rawHeaderKey === "string" ? rawHeaderKey.trim() : "";
@@ -764,7 +776,14 @@ async function startServer() {
     }
 
     const cookies = parseCookies(req.headers.cookie);
-    if (verifyStudioSessionToken(cookies.studio_session)) {
+    const headerSession =
+      typeof req.headers["x-studio-session"] === "string"
+        ? req.headers["x-studio-session"].trim()
+        : "";
+    if (
+      verifyStudioSessionToken(cookies.studio_session) ||
+      verifyStudioSessionToken(headerSession)
+    ) {
       return next();
     }
 
@@ -1723,15 +1742,41 @@ async function startServer() {
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
       server: { middlewareMode: true },
-      appType: "spa",
+      appType: "custom",
     });
     app.use(vite.middlewares);
+    app.use(async (req, res, next) => {
+      if (req.method !== "GET" || req.path.startsWith("/api/")) return next();
+      try {
+        const indexPath = path.join(process.cwd(), "index.html");
+        let html = fs.readFileSync(indexPath, "utf-8");
+        html = await vite.transformIndexHtml(req.originalUrl, html);
+        const token = res.locals.studioSessionToken || createStudioSessionToken();
+        html = injectSessionMeta(html, token);
+        res.status(200).set({
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+        });
+        return res.end(html);
+      } catch (err) {
+        vite.ssrFixStacktrace(err as Error);
+        return next(err);
+      }
+    });
   } else {
     const distPath = path.join(process.cwd(), "dist");
     app.use(["/server.cjs", "/server.cjs.map"], (_req: any, res: any) => res.status(404).end());
-    app.use(express.static(distPath));
+    app.use(express.static(distPath, { index: false }));
     app.use((_req, res) => {
-      res.sendFile(path.join(distPath, "index.html"));
+      const indexPath = path.join(distPath, "index.html");
+      let html = fs.readFileSync(indexPath, "utf-8");
+      const token = res.locals.studioSessionToken || createStudioSessionToken();
+      html = injectSessionMeta(html, token);
+      res.status(200).set({
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      return res.end(html);
     });
   }
 
